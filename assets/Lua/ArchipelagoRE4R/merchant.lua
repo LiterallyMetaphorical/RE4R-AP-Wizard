@@ -840,9 +840,7 @@ return function(ctx)
     -- reconciled in BOTH directions on connect and on every shop open:
     --   checked slot with stock  -> reduced to zero (no re-purchase)
     --   unchecked slot with none -> restored to one, PROVIDED the game says
-    --     its unlock waypoint has fired (isEnableUpdateFlag) - this heals
-    --     saves that walked a chapter before its addition existed (the
-    --     2026-08-16 chapter-1 rows) and any future waypoint quirk.
+    --     its unlock waypoint has fired (isEnableUpdateFlag).
     -- The waypoint flag enum: value N-1 fires entering display chapter N,
     -- value 0 at campaign start; clamped to the cp10 range 0..15.
     local function slot_unlock_flag(slot)
@@ -1832,6 +1830,57 @@ return function(ctx)
         end
     end
 
+    -- Loading a save replaces _CurrStockTable independently of the catalog.
+    -- addStock only updates existing entries. Re-register the catalog setting
+    -- for a missing AP row while the shop is open, preserving its stock limit.
+    local function repair_missing_stock(manager, item_id)
+        local stocks = manager:get_field("_CurrStockTable")
+        local hash = manager:call("getHash", item_id)
+        if stocks == nil or hash == nil then return nil, "stock table or hash unavailable" end
+        local present = stocks:call("ContainsKey", hash)
+        local row = manager:call("getShopItemSetting", item_id)
+        local setting = row and row:call("get_StockSetting")
+        if not setting or tonumber(row:call("get_ItemId")) ~= item_id then
+            return nil, "no matching catalog stock setting"
+        end
+        local enabled = setting:call("get_EnableStockSetting")
+        local max = tonumber(setting:call("get_MaxStock"))
+        local default = tonumber(setting:call("get_DefaultStock"))
+        if present ~= false or enabled ~= true or max ~= 1 or default ~= 0 then
+            return nil, string.format("stock=0, key present=%s, enabled=%s, max=%s, default=%s",
+                tostring(present), tostring(enabled), tostring(max), tostring(default))
+        end
+        manager:call("registerStockSetting", item_id, setting)
+        if stocks:call("ContainsKey", hash) ~= true then
+            return nil, "registerStockSetting did not create the stock entry"
+        end
+        manager:call("addStock", item_id, 1)
+        if tonumber(manager:call("getCurrStock", item_id)) ~= 1 then
+            return nil, "stock did not reach one after registration"
+        end
+        return "repaired"
+    end
+
+    local function sync_row_stock(manager, item_id, assigned)
+        local current = tonumber(manager:call("getCurrStock", item_id))
+        if current == nil then return nil, "stock unreadable" end
+        if assigned and current < 1 then
+            manager:call("addStock", item_id, 1 - current)
+            local after = tonumber(manager:call("getCurrStock", item_id))
+            if after == 1 then return "restocked" end
+            if after == 0 and bridge and bridge.shop_gui_open then
+                return repair_missing_stock(manager, item_id)
+            end
+            return nil, "stock after addStock: " .. tostring(after)
+        elseif not assigned and current > 0 then
+            manager:call("reduceStock", item_id, current)
+            if tonumber(manager:call("getCurrStock", item_id)) == 0 then return "emptied" end
+            return nil, "reduceStock did not empty the row"
+        end
+        return "unchanged"
+    end
+
+    local last_stock_warning
     function reconcile_stock()
         if merchant.slot_count == 0 then
             return
@@ -1844,34 +1893,28 @@ return function(ctx)
         -- row showing a check is stocked, a row showing nothing is emptied.
         local assignment = assign_rows(manager)
 
-        local zeroed, restored = 0, 0
+        local zeroed, restored, repaired = 0, 0, 0
+        local failures, first_error = 0, nil
         for _, row in ipairs(merchant.rows) do
-            local current = nil
-            pcall(function()
-                current = manager:call("getCurrStock", row.item_id)
-            end)
-            current = tonumber(current)
-            if current ~= nil then
-                if assignment[row.item_id] ~= nil then
-                    if current < 1 then
-                        local ok = pcall(function()
-                            manager:call("addStock", row.item_id, 1 - current)
-                        end)
-                        if ok then
-                            restored = restored + 1
-                        end
-                    end
-                elseif current > 0 then
-                    -- Nothing left to show here: either every check of this
-                    -- tier is bought, or none has been released yet.
-                    local ok = pcall(function()
-                        manager:call("reduceStock", row.item_id, current)
-                    end)
-                    if ok then
-                        zeroed = zeroed + 1
-                    end
-                end
+            local ok, result, detail = pcall(sync_row_stock, manager, row.item_id,
+                assignment[row.item_id] ~= nil)
+            if not ok or result == nil then
+                failures = failures + 1
+                first_error = first_error or string.format("item %d: %s", row.item_id,
+                    tostring(detail or result))
+            elseif result == "emptied" then
+                zeroed = zeroed + 1
+            elseif result == "restocked" or result == "repaired" then
+                restored = restored + 1
+                if result == "repaired" then repaired = repaired + 1 end
             end
+        end
+
+        if bridge and bridge.shop_gui_open then
+            local warning = first_error and string.format(
+                "Buy stock mismatch on %d row(s) (%s)", failures, first_error)
+            if warning and warning ~= last_stock_warning then info(warning) end
+            last_stock_warning = warning
         end
 
         dress_assigned_rows(assignment)
@@ -1881,7 +1924,7 @@ return function(ctx)
             info(string.format("%d row(s) emptied - nothing of that tier left to show", zeroed))
         end
         if restored > 0 then
-            info(string.format("%d row(s) restocked with the check they now carry", restored))
+            info(string.format("%d row(s) restocked (%d missing stock entries rebuilt)", restored, repaired))
         end
         if merchant.backlog > 0 then
             info(string.format(
@@ -2006,60 +2049,8 @@ return function(ctx)
         end
     end
 
-    -- [Staple top-up, Cam 2026-09-06] The shelf is meant to gain PerChapter of
-    -- each staple at every chapter waypoint, and the patcher writes exactly
-    -- that into the game's stock addition table: the ceilings prove it ran
-    -- (gunpowder 1/384, which is 24 x 16). The additions land as 1 all the
-    -- same, so gunpowder sits at one grain where it should hold 24. Root
-    -- cause is in the patched shop data and needs a rebuild; this makes the
-    -- shelf right in the meantime.
-    --
-    -- The game's own waypoint flags say how many chapters have arrived, which
-    -- is the same signal the shop uses to release checks, so this follows the
-    -- campaign rather than the clock. Each staple is topped up by what the
-    -- waypoint SHOULD have added beyond the 1 the game manages on its own,
-    -- once per waypoint, and the count granted is remembered in the session
-    -- file. A player who buys the shelf out does not get it back by walking
-    -- away and reopening, and a reload cannot mint a second helping. Staples
-    -- that only want 1 a chapter already work and are left alone.
-    -- item id -> units still owed to the shelf.
-    --
-    -- Three levers have been tried on this shelf and the log says what each
-    -- did. InGameShopManager.addStock and reduceStock: nothing at all, and
-    -- getCurrStock answers 1 for every item on the shelf. PurchaseItemBase.
-    -- setCurrStock on the row the tab draws: the write TOOK and the tab read
-    -- 24 for one build, then the game handed out a fresh list at 1 again, so
-    -- it was a promise of stock that could not be bought.
-    --
-    -- What is left is the shop's own store, InGameShopManager._CurrStockTable,
-    -- a Dictionary<UInt32, ShopItemStock> whose entries carry CurrStock and a
-    -- setter for it. If its key is the item id then this is the real number
-    -- the shelf and the purchase path both read.
-
-    -- The shop applies its own addition table through checkAddStock, one
-    -- chapter waypoint at a time. That is the call that reads the patched
-    -- +24 and puts it into whichever store the shelf and the purchase path
-    -- really use, so it is the only lever that can be right by construction:
-    -- everything we reached around it either did nothing (addStock,
-    -- reduceStock), read a number the shelf does not use (getCurrStock), or
-    -- lasted one frame (setCurrStock on the drawn row), and the store itself
-    -- is keyed by a hash we cannot derive from an item id (live: "in the
-    -- store=false").
-    --
-    -- Guarded by the same per-waypoint record as before, so a waypoint is
-    -- never applied twice however often the shop is opened.
-    local staple_apply_reported = false
-
-
-    -- [Staple stock, 2026-09-06] The one reading that settles whose fault the
-    -- short shelf is. The shop manager keeps the patched stock addition table
-    -- as _StockAdditionSettingTable: a waypoint (0..15) maps to one setting,
-    -- that holds one entry per difficulty, and each entry lists {item, count}
-    -- pairs to add when the waypoint fires. The patcher writes 24 gunpowder
-    -- into every waypoint at every difficulty; the shelf shows 1. Either the
-    -- table says 24 and the game is not applying it, or the table says 1 and
-    -- the patcher's write never landed. Reading it says which, and nothing
-    -- else can.
+    -- The stock addition table groups staple quantities by waypoint and
+    -- difficulty. Inspect it without replaying additions for the entire shop.
     local stock_additions_reported = false
 
     local function array_items(value)
@@ -2357,10 +2348,7 @@ return function(ctx)
                 local entry = list:call("get_Item", index)
                 if entry ~= nil then
                     item_id = tonumber(entry:call("get_ItemId"))
-                    -- The number the player actually reads: the shop manager's
-                    -- getCurrStock answered 1 for every item on the shelf,
-                    -- staples included, while the tab plainly showed different
-                    -- counts (2026-09-06). The list entry carries its own.
+                    -- Read the snapshot that the Buy tab actually displays.
                     stock = tonumber(entry:call("get_CurrStock"))
                     sold_out = entry:call("get_IsSoldOut")
                 end
