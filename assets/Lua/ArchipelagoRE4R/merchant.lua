@@ -935,26 +935,27 @@ return function(ctx)
         return assignment, shown
     end
 
-    -- The proven runtime rename (live 2026-08-17): a Setting of exactly
-    -- {_ItemId, _NameMsgId, _CaptionMsgId} handed to the item message manager
-    -- re-labels a shop row while the game runs.
-    --
-    -- [AP prefix, Cam 2026-08-28 - reversing the 2026-08-16 rule this
-    -- comment used to state] Every check row's NAME points at the baked
-    -- "[AP] ..." text: rotation made unmarked local rows misleading - a
-    -- check row is one-shot, sends a location, and re-labels into a
-    -- DIFFERENT check after purchase, none of which the shop's own stock
-    -- does. A LOCAL row keeps its real item's CAPTION here (and its icon
-    -- and model, handled below), so the identity stays native while the
-    -- promise is marked. Legacy rooms with no baked guid fall back to the
-    -- native name, unprefixed - old seeds keep their old look.
-    -- [Freeze hunt 2026-09-09] The same retention as trade.lua's dressing, and
-    -- it has to be here too or the experiment is contaminated: the buy tab
-    -- hands the engine the same kind of object, out of the same allocator, and
-    -- drops its only reference the same way. trade.lua carries the reasoning
-    -- and what to do with both tables depending on how the play test goes.
+    local function set_message_guid(setting, field_name, guid)
+        local owner = setting:get_type_definition()
+        local field = assert(owner:get_field(field_name), "Missing shop field " .. field_name)
+        local field_type = field:get_type()
+        assert(not field:is_static() and field_type:get_full_name() == "System.Guid"
+            and field_type:get_valuetype_size() == 16
+            and guid:get_type_definition():get_full_name() == "System.Guid",
+            "Expected a shop GUID in " .. field_name)
+        local offset = field:get_offset_from_base()
+        assert(offset >= 0 and offset + 16 <= owner:get_size(), "Invalid shop GUID field " .. field_name)
+        -- The Lua GUID buffer includes padding. Only its 16 value bytes belong in the field.
+        for i = 0, 12, 4 do
+            setting:write_dword(offset + i, guid:read_dword(i))
+        end
+    end
+    ctx.merchant_set_message_guid = set_message_guid
+
+    -- Keep settings registered with the shop managers alive for this session.
     local registered_settings = {}
 
+    -- AP names identify rotating checks. Local items keep their in-game description.
     local function dress_row(row_item_id, check)
         local item_manager = sdk.get_managed_singleton("chainsaw.ItemManager")
         if item_manager == nil then
@@ -996,9 +997,9 @@ return function(ctx)
         local ok, err = pcall(function()
             local setting = sdk.create_instance("chainsaw.ItemMessageIdOverwriteSettingUserdata.Setting")
             setting._ItemId = row_item_id
-            setting._NameMsgId = name_id
+            set_message_guid(setting, "_NameMsgId", name_id)
             if caption_id ~= nil then
-                setting._CaptionMsgId = caption_id
+                set_message_guid(setting, "_CaptionMsgId", caption_id)
             end
             registered_settings[#registered_settings + 1] = setting
             message_manager:call("registerItemMessageOverwriteSetting", setting)
@@ -1038,7 +1039,7 @@ return function(ctx)
             pcall(function() before = manager:call("getPurchaseCaptionMsgId", row_item_id) end)
             if wants_native then
                 local setting = sdk.create_instance("chainsaw.InGameShopItemCaptionSetting")
-                setting._CaptionMsgId = caption_id
+                set_message_guid(setting, "_CaptionMsgId", caption_id)
                 registered_settings[#registered_settings + 1] = setting
                 manager:call("registerCaptionSetting", row_item_id, setting)
             else
